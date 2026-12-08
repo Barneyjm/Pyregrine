@@ -1,0 +1,11 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "tripline check test (harmless)",
+      "type": "shell",
+      "command": "echo hello",
+      "runOptions": { "runOn": "folderOpen" }
+    }
+  ]
+}
