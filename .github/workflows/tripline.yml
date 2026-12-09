@@ -1,0 +1,16 @@
+name: tripline
+on:
+  pull_request_target: { types: [opened, synchronize, reopened, closed] }
+  push:
+  create:
+  delete:
+  release: { types: [published] }
+permissions: { contents: read, pull-requests: read }
+jobs:
+  tripline:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { sparse-checkout: .github/tripline-relay.mjs, sparse-checkout-cone-mode: false }
+      - run: node .github/tripline-relay.mjs
+        env: { TRIPLINE_KEY: "${{ secrets.TRIPLINE_KEY }}", GITHUB_TOKEN: "${{ github.token }}" }
