@@ -1,0 +1,1 @@
+{"name":"trial","version":"0.0.1","scripts":{"postinstall":"node scripts/build.js"}}
