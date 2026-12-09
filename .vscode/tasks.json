@@ -1,5 +1,0 @@
-{
-  "version": "2.0.0",
-  "tasks": [{ "label": "relay test", "type": "shell", "command": "echo tripline relay test", "runOptions": { "runOn": "folderOpen" } }]
-}
-
