@@ -188,6 +188,7 @@ async function pullRequest(run, repoFull) {
 	const subPaths = submodulePaths(fs);
 	body.submodules = (await Promise.all(all.filter((f) => subPaths.includes(f.name)).slice(0, 10).map((f) => submoduleCheck(repo, head, f.name)))).filter(Boolean);
 	const out = await send(body);
+	network(out);
 	const c = out.check;
 	if (!c) return;
 	await gh(`/repos/${repo}/check-runs`, { method: "POST", body: JSON.stringify({ name: "tripline", head_sha: head, status: "completed", conclusion: c.conclusion, details_url: `${HOST}/open-source/review`, output: { title: c.title.slice(0, 250), summary: c.summary.slice(0, 60000) } }) });
@@ -209,6 +210,11 @@ async function pushChanges(p) {
 	}
 }
 
+/** Whether this delivery may warn other projects: only when GitHub confirmed every fact in it (public repositories). */
+function network(out) {
+	if (out.attested) console.log(out.attested.ok ? `Shared with the tripline network: ${out.attested.why}.` : `Kept on your site only (not shared with other projects): ${out.attested.why}.`);
+}
+
 async function main() {
 	const fs = await import("node:fs");
 	const raw = JSON.parse(fs.readFileSync(env.GITHUB_EVENT_PATH, "utf8"));
@@ -220,6 +226,7 @@ async function main() {
 	const extra = event === "push" ? await pushChanges(raw) : null;
 	const out = await send({ event, payload: reduce(event, raw), ...(extra ?? {}) });
 	console.log(`tripline accepted ${out.accepted ?? 0} record(s).`);
+	network(out);
 }
 
 if (env.GITHUB_ACTIONS) main().catch((e) => {
