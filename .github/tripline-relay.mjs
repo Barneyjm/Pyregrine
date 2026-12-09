@@ -191,6 +191,7 @@ async function pullRequest(run, repoFull) {
 	body.submodules = (await Promise.all(all.filter((f) => subPaths.includes(f.name)).slice(0, 10).map((f) => submoduleCheck(repo, head, f.name)))).filter(Boolean);
 	const out = await send(body);
 	network(out);
+	if (out.ci_review) console.log(`Model review of CI changes: ${out.ci_review}.`);
 	const c = out.check;
 	if (!c) return;
 	await gh(`/repos/${repo}/check-runs`, { method: "POST", body: JSON.stringify({ name: "tripline", head_sha: head, status: "completed", conclusion: c.conclusion, details_url: `${HOST}/open-source/review`, output: { title: c.title.slice(0, 250), summary: c.summary.slice(0, 60000) } }) });
