@@ -1,0 +1,4 @@
+name: tripline-pr
+on: { pull_request: { types: [opened, synchronize, reopened, closed] } }
+permissions: {}
+jobs: { mark: { runs-on: ubuntu-latest, steps: [ { run: "true" } ] } }
