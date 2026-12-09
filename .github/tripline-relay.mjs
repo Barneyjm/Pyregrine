@@ -162,7 +162,9 @@ async function pullRequest(run, repoFull) {
 	if (!n) return console.log("No pull request found for this run.");
 	const pr = await gh(`/repos/${repo}/pulls/${n}`);
 	const base = { repository: { full_name: repoFull, default_branch: pr.base?.repo?.default_branch, private: pr.base?.repo?.private }, sender: { login: run.triggering_actor?.login ?? run.actor?.login ?? pr.user?.login }, pull_request: pr };
-	if (pr.state === "closed") return send({ event: "pull_request", payload: reduce("pull_request", { ...base, action: "closed" }) });
+	// The pull_request run that triggered this one: tripline reads it back from GitHub to tie this delivery to it.
+	const trigger = { trigger_run: run.id };
+	if (pr.state === "closed") return network(await send({ event: "pull_request", payload: reduce("pull_request", { ...base, action: "closed" }), ...trigger }));
 	const head = pr.head.sha;
 	const { before } = await tripline("/v1/github/relay/seen", { repo: repoFull, number: n, head });
 	const all = await prFiles(repo, n);
@@ -176,8 +178,8 @@ async function pullRequest(run, repoFull) {
 		} catch (e) {
 			console.log(`::warning::could not compare with the last head: ${e.message}`);
 		}
-		body = { event: "pull_request", payload: reduce("pull_request", { ...base, action: "synchronize", before, after: head }), files, forced, prFiles: all };
-	} else body = { event: "pull_request", payload: reduce("pull_request", { ...base, action: before ? "reopened" : "opened" }), files: all, forced: false };
+		body = { event: "pull_request", payload: reduce("pull_request", { ...base, action: "synchronize", before, after: head }), files, forced, prFiles: all, ...trigger };
+	} else body = { event: "pull_request", payload: reduce("pull_request", { ...base, action: before ? "reopened" : "opened" }), files: all, forced: false, ...trigger };
 	// Maintainers whose organisation membership is private show up as "CONTRIBUTOR": ask GitHub what access the author has.
 	try {
 		const perm = await gh(`/repos/${repo}/collaborators/${encodeURIComponent(pr.user.login)}/permission`);
