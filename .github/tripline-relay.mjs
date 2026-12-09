@@ -12,7 +12,9 @@
 //
 // Setup:
 //   1. Save this file in your repository as .github/tripline-relay.mjs
-//   2. Add a repository (or organisation) secret TRIPLINE_KEY: a site key from the tripline portal.
+//   2. In the tripline portal (your site, Trust sources), allow your GitHub account or organisation. No key or secret is
+//      needed: each run proves to tripline which repository it is with a short-lived token signed by GitHub.
+//      (Or use a key instead: a repository secret TRIPLINE_KEY, and TRIPLINE_KEY in env below in place of TRIPLINE_SITE.)
 //   3. Add two workflows. The first does nothing; it only marks that a pull request changed:
 //
 //      # .github/workflows/tripline-pr.yml
@@ -29,15 +31,15 @@
 //        create:
 //        delete:
 //        release: { types: [published] }
-//      permissions: { contents: read, pull-requests: read, checks: write }
+//      permissions: { contents: read, pull-requests: read, checks: write, id-token: write }
 //      jobs:
 //        tripline:
 //          runs-on: ubuntu-latest
 //          steps:
 //            - uses: actions/checkout@v5
-//              with: { sparse-checkout: .github/tripline-relay.mjs, sparse-checkout-cone-mode: false }
+//              with: { sparse-checkout: "/.github/\n/.gitmodules\n/Makefile\n*.mk", sparse-checkout-cone-mode: false }
 //            - run: node .github/tripline-relay.mjs
-//              env: { TRIPLINE_KEY: "${{ secrets.TRIPLINE_KEY }}", GITHUB_TOKEN: "${{ github.token }}" }
+//              env: { TRIPLINE_SITE: "site_...", GITHUB_TOKEN: "${{ github.token }}" }
 //
 // The second workflow always runs from your default branch, never from a pull request, so a contributor cannot change
 // what it sends, and it never checks out or runs a pull request's code. It looks each pull request up through GitHub's
@@ -65,6 +67,46 @@ export function reduce(event, p) {
 	return out;
 }
 
+/** Paths of scripts your CI runs, read from your own workflows, Makefiles and .mk files on the default branch. Only these
+ * path names are sent (so tripline can point at pull requests that change them); the files themselves never are. */
+export function ciPathsFrom(texts) {
+	const out = new Set();
+	for (const t of texts) for (const m of String(t).matchAll(/(?:^|[\s"'=(])(?:\.\/)?((?:[\w.-]+\/)*[\w.-]+\.(?:sh|bash|py|mjs|cjs|js|ts|pl|rb|ps1))(?=$|[\s"';)|&])/gm)) {
+		const path = m[1].replace(/^\.\//, "");
+		// A bare name.js is usually prose ("Node.js"); scripts are kept by folder or by a script-only extension.
+		if (!path.includes("://") && !path.startsWith("/") && path.length < 200 && (path.includes("/") || /\.(sh|bash|py|pl|rb|ps1)$/.test(path))) out.add(path);
+	}
+	return [...out].slice(0, 500);
+}
+function localCiPaths(fs) {
+	const texts = [];
+	const read = (f) => { try { texts.push(fs.readFileSync(f, "utf8")); } catch {} };
+	const walk = (dir, test) => { let list = []; try { list = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; } for (const e of list) { const f = `${dir}/${e.name}`; if (e.isDirectory() && e.name !== ".git" && e.name !== "node_modules") walk(f, test); else if (test(e.name)) read(f); } };
+	walk(".github", (n) => /\.ya?ml$/.test(n));
+	read("Makefile");
+	walk(".", (n) => /\.mk$/.test(n));
+	return ciPathsFrom(texts);
+}
+function submodulePaths(fs) {
+	try { return [...fs.readFileSync(".gitmodules", "utf8").matchAll(/^\s*path\s*=\s*(.+?)\s*$/gm)].map((m) => m[1]); } catch { return []; }
+}
+/** Where a moved submodule now points, and whether that commit is on the submodule's own default branch. */
+async function submoduleCheck(repo, head, path) {
+	try {
+		const c = await gh(`/repos/${repo}/contents/${path.split("/").map(encodeURIComponent).join("/")}?ref=${head}`);
+		if (c.type !== "submodule" || !SHA.test(c.sha)) return null;
+		const m = /github\.com[/:]([\w.-]+)\/([\w.-]+?)(?:\.git)?\/?$/.exec(String(c.submodule_git_url ?? ""));
+		if (!m) return { path, sha: c.sha, onDefault: null };
+		const sub = `${encodeURIComponent(m[1])}/${encodeURIComponent(m[2])}`;
+		const info = await gh(`/repos/${sub}`);
+		const cmp = await gh(`/repos/${sub}/compare/${encodeURIComponent(info.default_branch)}...${c.sha}`).catch(() => null);
+		return { path, sha: c.sha, onDefault: cmp ? cmp.status === "behind" || cmp.status === "identical" : false };
+	} catch (e) {
+		console.log(`::warning::could not check submodule ${path}: ${e.message}`);
+		return null;
+	}
+}
+
 async function gh(path, init) {
 	const r = await fetch(`https://api.github.com${path}`, { ...init, headers: { authorization: `Bearer ${env.GITHUB_TOKEN}`, accept: "application/vnd.github+json", "x-github-api-version": "2022-11-28", ...(init?.body ? { "content-type": "application/json" } : {}) } });
 	if (!r.ok) throw new Error(`GitHub ${r.status} for ${path.split("?")[0]}`);
@@ -74,8 +116,20 @@ const names = (files) => (files ?? []).slice(0, 300).map((f) => ({ name: String(
 const SHA = /^[0-9a-f]{40}$/;
 const repoPath = (full) => full.split("/").map(encodeURIComponent).join("/");
 
+/** How this run proves itself to tripline: the site key if there is one, else a GitHub Actions token addressed to tripline
+ * (needs id-token: write) with the site named in TRIPLINE_SITE. The token lasts minutes and is never stored. */
+let auth = null;
+async function credentials() {
+	if (auth) return auth;
+	if (env.TRIPLINE_KEY) return (auth = { authorization: `Bearer ${env.TRIPLINE_KEY}` });
+	if (!env.TRIPLINE_SITE) throw new Error("set TRIPLINE_SITE (your site id) or TRIPLINE_KEY");
+	if (!env.ACTIONS_ID_TOKEN_REQUEST_URL) throw new Error("add id-token: write to the workflow's permissions (or use TRIPLINE_KEY)");
+	const r = await fetch(`${env.ACTIONS_ID_TOKEN_REQUEST_URL}&audience=${encodeURIComponent(HOST)}`, { headers: { authorization: `bearer ${env.ACTIONS_ID_TOKEN_REQUEST_TOKEN}` } });
+	if (!r.ok) throw new Error(`GitHub would not issue a token: ${r.status}`);
+	return (auth = { authorization: `Bearer ${(await r.json()).value}`, "x-tripline-site": env.TRIPLINE_SITE });
+}
 async function tripline(path, body) {
-	const r = await fetch(`${HOST}${path}`, { method: "POST", headers: { authorization: `Bearer ${env.TRIPLINE_KEY}`, "content-type": "application/json", "user-agent": "tripline-relay/2" }, body: JSON.stringify(body), signal: AbortSignal.timeout(15000) });
+	const r = await fetch(`${HOST}${path}`, { method: "POST", headers: { ...(await credentials()), "content-type": "application/json", "user-agent": "tripline-relay/3" }, body: JSON.stringify(body), signal: AbortSignal.timeout(15000) });
 	const out = await r.json().catch(() => ({}));
 	if (!r.ok) throw new Error(`tripline ${r.status}: ${out.detail ?? out.error ?? ""}`);
 	return out;
@@ -124,6 +178,15 @@ async function pullRequest(run, repoFull) {
 		}
 		body = { event: "pull_request", payload: reduce("pull_request", { ...base, action: "synchronize", before, after: head }), files, forced, prFiles: all };
 	} else body = { event: "pull_request", payload: reduce("pull_request", { ...base, action: before ? "reopened" : "opened" }), files: all, forced: false };
+	// Maintainers whose organisation membership is private show up as "CONTRIBUTOR": ask GitHub what access the author has.
+	try {
+		const perm = await gh(`/repos/${repo}/collaborators/${encodeURIComponent(pr.user.login)}/permission`);
+		if (["admin", "maintain", "write"].includes(perm.permission)) body.maintainer = true;
+	} catch {}
+	const fs = await import("node:fs");
+	body.ciPaths = localCiPaths(fs);
+	const subPaths = submodulePaths(fs);
+	body.submodules = (await Promise.all(all.filter((f) => subPaths.includes(f.name)).slice(0, 10).map((f) => submoduleCheck(repo, head, f.name)))).filter(Boolean);
 	const out = await send(body);
 	const c = out.check;
 	if (!c) return;
@@ -150,7 +213,6 @@ async function main() {
 	const fs = await import("node:fs");
 	const raw = JSON.parse(fs.readFileSync(env.GITHUB_EVENT_PATH, "utf8"));
 	const event = env.GITHUB_EVENT_NAME;
-	if (!env.TRIPLINE_KEY) throw new Error("set the TRIPLINE_KEY secret");
 	if (event === "workflow_run") {
 		if (raw.workflow_run?.event !== "pull_request") return;
 		return pullRequest(raw.workflow_run, raw.repository.full_name);
